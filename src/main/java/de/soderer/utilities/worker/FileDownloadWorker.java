@@ -3,10 +3,15 @@ package de.soderer.utilities.worker;
 import java.io.BufferedInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.Proxy;
 import java.net.URI;
 import java.net.URLConnection;
+import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
 import de.soderer.utilities.UserError;
@@ -16,6 +21,11 @@ import de.soderer.utilities.Utilities;
  * Worker that downloads a URL into a new file.
  * Its result is true on success and false if it was cancelled. An HTTP 401 response results in a
  * {@link UserError} with reason {@link UserError.Reason#UnauthenticatedOrUnauthorized}.
+ * <p>
+ * With credentials (see {@link #withPostCredentials(String, char[])}) the download is requested by POST with
+ * "username" and "password" form url encoded in the request body, so they never appear in the URL.
+ * The credentials are only sent to the origin (scheme, host and port) of the download URL.
+ * </p>
  */
 public class FileDownloadWorker extends WorkerSimple<Boolean> {
 	/**
@@ -31,6 +41,8 @@ public class FileDownloadWorker extends WorkerSimple<Boolean> {
 	private final String downloadUrl;
 	private final File destinationFile;
 	private Proxy proxy = null;
+	private String postUsername = null;
+	private char[] postPassword = null;
 
 	/**
 	 * Creates a download worker.
@@ -63,6 +75,31 @@ public class FileDownloadWorker extends WorkerSimple<Boolean> {
 	 */
 	public FileDownloadWorker withProxy(final Proxy newProxy) {
 		setProxy(newProxy);
+		return this;
+	}
+
+	/**
+	 * Sets credentials, which are sent in the body of a POST request instead of a plain GET request.
+	 * The password array is not copied, it must not be cleared before the download is done.
+	 *
+	 * @param username username, or null for a plain GET request without credentials
+	 * @param password password, may be null
+	 */
+	public void setPostCredentials(final String username, final char[] password) {
+		postUsername = username;
+		postPassword = password;
+	}
+
+	/**
+	 * Sets credentials, which are sent in the body of a POST request instead of a plain GET request.
+	 * The password array is not copied, it must not be cleared before the download is done.
+	 *
+	 * @param username username, or null for a plain GET request without credentials
+	 * @param password password, may be null
+	 * @return this worker for chaining
+	 */
+	public FileDownloadWorker withPostCredentials(final String username, final char[] password) {
+		setPostCredentials(username, password);
 		return this;
 	}
 
@@ -137,6 +174,8 @@ public class FileDownloadWorker extends WorkerSimple<Boolean> {
 	 */
 	private URLConnection openCheckedConnection() throws Exception {
 		String currentUrl = downloadUrl;
+		// Credentials are only sent with the first request and with redirects keeping the method (307, 308) to the same origin
+		boolean sendCredentials = postUsername != null;
 		for (int redirectCount = 0;; redirectCount++) {
 			final URLConnection urlConnection;
 			if (proxy != null) {
@@ -152,6 +191,9 @@ public class FileDownloadWorker extends WorkerSimple<Boolean> {
 
 			final HttpURLConnection httpConnection = (HttpURLConnection) urlConnection;
 			httpConnection.setInstanceFollowRedirects(false);
+			if (sendCredentials) {
+				sendPostCredentials(httpConnection);
+			}
 			final int responseCode = httpConnection.getResponseCode();
 			if (responseCode == 301 || responseCode == 302 || responseCode == 303 || responseCode == 307 || responseCode == 308) {
 				final String location = httpConnection.getHeaderField("Location");
@@ -165,6 +207,17 @@ public class FileDownloadWorker extends WorkerSimple<Boolean> {
 				if (currentUrl.toLowerCase(Locale.ROOT).startsWith("https:") && !nextUrl.toLowerCase(Locale.ROOT).startsWith("https:")) {
 					throw new Exception("Insecure HTTP redirect from https to: " + nextUrl);
 				}
+				if (sendCredentials) {
+					if (responseCode == 307 || responseCode == 308) {
+						// The method and body must be repeated, but credentials must not be sent to another server
+						if (!isSameOrigin(currentUrl, nextUrl)) {
+							throw new Exception("HTTP redirect of a request with credentials to another server: " + nextUrl);
+						}
+					} else {
+						// 301, 302, 303: the redirect target is requested by GET without credentials
+						sendCredentials = false;
+					}
+				}
 				currentUrl = nextUrl;
 			} else if (responseCode == 401) {
 				httpConnection.disconnect();
@@ -175,6 +228,87 @@ public class FileDownloadWorker extends WorkerSimple<Boolean> {
 			} else {
 				return httpConnection;
 			}
+		}
+	}
+
+	/**
+	 * Sends the credentials form url encoded in the body of a POST request.
+	 * The password is never converted to a String, the request body is cleared after sending.
+	 */
+	private void sendPostCredentials(final HttpURLConnection httpConnection) throws Exception {
+		final byte[] usernamePart = ("username=" + URLEncoder.encode(postUsername, StandardCharsets.UTF_8) + "&password=").getBytes(StandardCharsets.UTF_8);
+		final byte[] passwordPart = formUrlEncode(postPassword == null ? new char[0] : postPassword);
+		final byte[] body = new byte[usernamePart.length + passwordPart.length];
+		try {
+			System.arraycopy(usernamePart, 0, body, 0, usernamePart.length);
+			System.arraycopy(passwordPart, 0, body, usernamePart.length, passwordPart.length);
+
+			httpConnection.setRequestMethod("POST");
+			httpConnection.setDoOutput(true);
+			httpConnection.setRequestProperty("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8");
+			httpConnection.setFixedLengthStreamingMode(body.length);
+			try (OutputStream outputStream = httpConnection.getOutputStream()) {
+				outputStream.write(body);
+			}
+		} finally {
+			Utilities.clear(passwordPart);
+			Utilities.clear(body);
+		}
+	}
+
+	/**
+	 * Form url encoding (application/x-www-form-urlencoded, UTF-8) of a char array without creating a String
+	 */
+	private static byte[] formUrlEncode(final char[] value) {
+		final ByteBuffer utf8Buffer = StandardCharsets.UTF_8.encode(CharBuffer.wrap(value));
+		final byte[] utf8Bytes = new byte[utf8Buffer.remaining()];
+		utf8Buffer.get(utf8Bytes);
+		if (utf8Buffer.hasArray()) {
+			Utilities.clear(utf8Buffer.array());
+		}
+
+		final byte[] encoded = new byte[utf8Bytes.length * 3];
+		int length = 0;
+		for (final byte utf8Byte : utf8Bytes) {
+			final int unsignedByte = utf8Byte & 0xFF;
+			if ((unsignedByte >= 'a' && unsignedByte <= 'z') || (unsignedByte >= 'A' && unsignedByte <= 'Z') || (unsignedByte >= '0' && unsignedByte <= '9')
+					|| unsignedByte == '-' || unsignedByte == '_' || unsignedByte == '.' || unsignedByte == '*') {
+				encoded[length++] = (byte) unsignedByte;
+			} else if (unsignedByte == ' ') {
+				encoded[length++] = '+';
+			} else {
+				encoded[length++] = '%';
+				encoded[length++] = (byte) Character.toUpperCase(Character.forDigit(unsignedByte >> 4, 16));
+				encoded[length++] = (byte) Character.toUpperCase(Character.forDigit(unsignedByte & 0xF, 16));
+			}
+		}
+		final byte[] result = new byte[length];
+		System.arraycopy(encoded, 0, result, 0, length);
+		Utilities.clear(utf8Bytes);
+		Utilities.clear(encoded);
+		return result;
+	}
+
+	/**
+	 * Checks whether two URLs have the same scheme, host and port
+	 */
+	private static boolean isSameOrigin(final String url1, final String url2) {
+		final URI uri1 = URI.create(url1);
+		final URI uri2 = URI.create(url2);
+		return uri1.getScheme() != null && uri1.getScheme().equalsIgnoreCase(uri2.getScheme())
+				&& uri1.getHost() != null && uri1.getHost().equalsIgnoreCase(uri2.getHost())
+				&& getPort(uri1) == getPort(uri2);
+	}
+
+	private static int getPort(final URI uri) {
+		if (uri.getPort() >= 0) {
+			return uri.getPort();
+		} else if ("https".equalsIgnoreCase(uri.getScheme())) {
+			return 443;
+		} else if ("http".equalsIgnoreCase(uri.getScheme())) {
+			return 80;
+		} else {
+			return -1;
 		}
 	}
 }
