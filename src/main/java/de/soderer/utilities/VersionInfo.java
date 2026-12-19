@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets;
 /**
  * Access to the version information of the running application.
  *
- * <p>The version is read from the classpath resources "build.version" (first line), "VersionInfo.txt" or "version.txt".
+ * <p>The version is read from the classpath resources "build.version" (first line), "application_version.txt".
  * In "VersionInfo.txt" the placeholder {@code ${build.version}} is replaced by the content of "build.version".</p>
  */
 public class VersionInfo {
@@ -62,8 +62,8 @@ public class VersionInfo {
 	}
 
 	/**
-	 * Get the full version information text of the running application from the classpath resource "VersionInfo.txt"
-	 * (or "version.txt" as fallback), with {@code ${build.version}} replaced by the build version.
+	 * Get the full version information text of the running application from the classpath resource "application_version.txt",
+	 * with {@code ${build.version}} replaced by the build version.
 	 *
 	 * @return version information text, or an error text like "VersionInfo not found"
 	 */
@@ -109,7 +109,7 @@ public class VersionInfo {
 	}
 
 	private static String getVersionText() {
-		try (InputStream inputStream = VersionInfo.class.getClassLoader().getResourceAsStream("version.txt")) {
+		try (InputStream inputStream = VersionInfo.class.getClassLoader().getResourceAsStream("application_version.txt")) {
 			return new String(IoUtilities.toByteArray(inputStream), StandardCharsets.UTF_8);
 		} catch (@SuppressWarnings("unused") final Exception e) {
 			return "VersionInfo not found";
